@@ -98,14 +98,17 @@ and `resolve_voice` raises `ValueError` if a name exists in several languages, w
 
 `VOICE_MAPPING` maps the 11 OpenAI voice names onto voices that the loaded model actually has, and is
 built at startup: a preferred Kitten 0.8 speaker (`alloy` -> `Jasper`, ...) when the model has it,
-otherwise voices from `MODEL_VOICES` in order (e.g. pico has no `Jasper`, so `alloy` -> `Eleanor`).
-That is why the same OpenAI name can select different speakers per model: never hardcode the resolved
-value.
+otherwise the model's **default-language** voices in order (pico has no 0.8 speakers, so `alloy` ->
+`Eleanor`, all English). Falling back through `MODEL_VOICES` instead of `default_language_voices()`
+would silently hand `echo` a German voice. That is why the same OpenAI name can select different
+speakers per model: never hardcode the resolved value.
 
 Unknown voices do **not** 400 — `resolve_voice` silently falls back to `DEFAULT_VOICE` (the model's
-first voice unless it has `Jasper`). `GET /v1/voices` lists OpenAI aliases plus every model voice, so
-adding a Kitten voice needs no code change; adding an OpenAI alias only needs an entry in
-`OPENAI_VOICES`/`PREFERRED_VOICE`.
+first default-language voice unless it has `Jasper`). `GET /v1/voices` lists OpenAI aliases plus
+every model voice with its `language` (from `VOICE_LANGUAGES`, built from `m.voices()` when the model
+has per-language voice sets), so adding a Kitten voice needs no code change; adding an OpenAI alias
+only needs an entry in `OPENAI_VOICES`/`PREFERRED_VOICE`. README documents the resulting table for the
+default model — update it when the default model or the alias list changes.
 
 ## Error contract
 

@@ -62,17 +62,33 @@ def available_voices():
     return [v for v in flat if not (v in seen or seen.add(v))]
 
 
+def default_language_voices():
+    """The voices of the model's default language (English for every KittenTTS model)."""
+    voices = m.available_voices
+    if not isinstance(voices, dict):
+        return list(voices)
+    language = getattr(m, "default_language", None) or next(iter(voices))
+    return list(voices.get(language) or available_voices())
+
+
 MODEL_VOICES = available_voices()
-DEFAULT_VOICE = "Jasper" if "Jasper" in MODEL_VOICES else MODEL_VOICES[0]
+DEFAULT_LANGUAGE = getattr(m, "default_language", "en")
+DEFAULT_VOICE = "Jasper" if "Jasper" in MODEL_VOICES else default_language_voices()[0]
+# Voice name -> language, for the models that ship one voice set per language.
+VOICE_LANGUAGES = ({voice["name"]: voice["language"] for voice in m.voices()}
+                   if hasattr(m, "voices") else {})
 
 # OpenAI voice -> model voice, built from the voices this model actually has.
+# OpenAI names describe speakers, not languages, so they always resolve to a voice
+# of the model's default language unless the same KittenTTS speaker exists.
 VOICE_MAPPING = {}
 for index, openai_voice in enumerate(OPENAI_VOICES):
     preferred = PREFERRED_VOICE[openai_voice]
     if preferred in MODEL_VOICES:
         VOICE_MAPPING[openai_voice] = preferred
     else:
-        VOICE_MAPPING[openai_voice] = MODEL_VOICES[index % len(MODEL_VOICES)]
+        english = default_language_voices()
+        VOICE_MAPPING[openai_voice] = english[index % len(english)]
 
 MIN_SPEED = 0.25
 MAX_SPEED = 4.0
@@ -332,17 +348,17 @@ async def list_models():
 
 @app.get("/v1/voices")
 async def list_voices():
-    """List available voices."""
-    voices = list(VOICE_MAPPING.keys()) + [
-        voice for voice in MODEL_VOICES if voice not in VOICE_MAPPING
-    ]
-    return {
-        "object": "list",
-        "data": [
-            {"id": voice, "name": voice.title(), "object": "voice"}
-            for voice in voices
-        ]
-    }
+    """List available voices, with the language they speak when the model knows it."""
+    aliases = list(VOICE_MAPPING.keys())
+    voices = aliases + [voice for voice in MODEL_VOICES if voice not in aliases]
+    data = []
+    for voice in voices:
+        entry = {"id": voice, "name": voice.title(), "object": "voice"}
+        language = VOICE_LANGUAGES.get(VOICE_MAPPING.get(voice, voice))
+        if language:
+            entry["language"] = language
+        data.append(entry)
+    return {"object": "list", "data": data}
 
 
 @app.get("/health")
