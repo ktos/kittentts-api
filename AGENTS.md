@@ -41,20 +41,38 @@ There is no test suite, no lint step, and no type-checking configuration. Do not
 ## Architecture / data flow
 
 ```
-POST /v1/audio/speech  ->  validate -> map voice -> m.generate(text[, speed])
-                       ->  convert_audio() -> Response bytes with Content-Disposition
+POST /v1/audio/speech  ->  validate -> map voice
+    stream_format=audio -> m.generate(text[, speed]) -> convert_audio() -> Response bytes
+    stream_format=sse   -> audio_chunks() -> base64 PCM in speech.audio.delta events
 ```
 
 - `TTSRequest` (pydantic model) is the request schema: `model`, `input`, `voice`, `response_format`,
   `speed`, `stream_format`.
 - `convert_audio()` always writes WAV in memory via `soundfile` first; MP3/OGG are re-exported with
-  `pydub`. A plain WAV at speed 1.0 returns the buffer untouched. Adding a format means touching both
-  the `convert_audio` branch chain and the `supported_formats` whitelist in the endpoint.
-- Responses are a fully buffered `Response` with an `attachment` `Content-Disposition`. There is **no
-  real streaming**; `stream_format` must be `"audio"`, anything else is a 400.
-- `m.generate` is blocking, so it is called through `run_in_threadpool`. The underlying engine is
-  still effectively serialised per model instance.
+  `pydub`, PCM is written as headerless 16-bit LE via `soundfile`'s `format='RAW'`. A plain WAV/PCM
+  at speed 1.0 returns the buffer untouched. Adding a format means touching the `convert_audio`
+  branch chain and the `supported_formats` whitelist in the endpoint.
+- `stream_format` accepts `audio` (default) and `sse`; `sse` is only valid with
+  `response_format: "pcm"` (400 otherwise), matching OpenAI.
+- `sse` responses are `StreamingResponse`s of `speech.audio.delta` events (`{"type", "audio"}` with
+  base64 raw PCM) plus a final `speech.audio.done` event carrying **estimated** token usage; the
+  model exposes no token counts. Generation errors after the headers are sent cannot become an
+  HTTP status, so they are emitted as an `error` event.
+- `m.generate` / `m.generate_stream` are blocking, so `generate` goes through `run_in_threadpool` and
+  the SSE generator is a sync iterator that Starlette iterates in a threadpool. The engine is still
+  effectively serialised per model instance.
 - Endpoints: `POST /v1/audio/speech`, `GET /v1/models`, `GET /v1/voices`, `GET /health`.
+
+## Streaming specifics
+
+- `audio_chunks()` is the single source of chunks: model-native `generate_stream(..., speed=...)`
+  when the model takes `speed`, plain `generate_stream` at speed 1.0, and for models without native
+  speed at speed != 1.0 a full `generate()` + one ffmpeg atempo pass, streamed as one delta. Keep
+  those three paths working when touching speed or streaming.
+- Streaming is **chunk-level**: the frontend splits at sentence ends, so short input yields a single
+  delta and no latency win; chunks are yielded untrimmed (no edge fades or join trimming like
+  `generate()`), so streamed joins are rougher than buffered output.
+- `Content-Disposition`/filename headers are only set on buffered responses.
 
 ## `kittenml` model families — two different APIs behind one constructor
 
@@ -91,8 +109,8 @@ adding a Kitten voice needs no code change; adding an OpenAI alias only needs an
 
 ## Error contract
 
-- Empty `input`, unsupported `response_format`, non-`audio` `stream_format`, or `speed` outside
-  0.25-4.0 -> 400 with a `detail` string.
+- Empty `input`, unsupported `response_format`, unsupported `stream_format`, `sse` without
+  `response_format: "pcm"`, or `speed` outside 0.25-4.0 -> 400 with a `detail` string.
 - `ValueError` from the model or conversion -> 400; any other exception -> 500 prefixed
   `"TTS generation failed: "`.
 - `list_models` returns the loaded repository id (`KITTEN_TTS_MODEL`) followed by hardcoded

@@ -1,8 +1,11 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
+import base64
 import inspect
+import json
+import math
 import soundfile as sf
 import io
 import os
@@ -98,6 +101,22 @@ class TTSRequest(BaseModel):
     stream_format: str = "audio"
 
 
+def wav_buffer(audio_data, sample_rate: int = SAMPLE_RATE) -> io.BytesIO:
+    """Encode float32 samples as a WAV file in memory."""
+    buffer = io.BytesIO()
+    sf.write(buffer, audio_data, sample_rate, format='WAV')
+    buffer.seek(0)
+    return buffer
+
+
+def pcm_buffer(audio_data, sample_rate: int = SAMPLE_RATE) -> io.BytesIO:
+    """Encode float32 samples as raw 16-bit little-endian mono PCM (no header)."""
+    buffer = io.BytesIO()
+    sf.write(buffer, audio_data, sample_rate, format='RAW', subtype='PCM_16')
+    buffer.seek(0)
+    return buffer
+
+
 def apply_speed(audio_segment: AudioSegment, speed: float) -> AudioSegment:
     """Time-stretch without changing pitch, using ffmpeg atempo via pydub."""
     if abs(speed - 1.0) < 1e-3:
@@ -113,36 +132,44 @@ def apply_speed(audio_segment: AudioSegment, speed: float) -> AudioSegment:
     return audio_segment
 
 
+def stretch_wav(audio_data, sample_rate: int, speed: float) -> io.BytesIO:
+    """WAV bytes of `audio_data` played at `speed` (ffmpeg atempo, pitch preserved)."""
+    audio_segment = AudioSegment.from_wav(wav_buffer(audio_data, sample_rate))
+    audio_segment = apply_speed(audio_segment, speed)
+    output_buffer = io.BytesIO()
+    audio_segment.export(output_buffer, format="wav")
+    output_buffer.seek(0)
+    return output_buffer
+
+
 def convert_audio(audio_data, output_format: str, sample_rate: int = SAMPLE_RATE,
                   speed: float = 1.0):
     """Convert audio to the requested format."""
 
-    # First, write audio to WAV buffer
-    wav_buffer = io.BytesIO()
-    sf.write(wav_buffer, audio_data, sample_rate, format='WAV')
-    wav_buffer.seek(0)
+    if output_format == "pcm":
+        if abs(speed - 1.0) >= 1e-3:
+            audio_data, _ = sf.read(
+                stretch_wav(audio_data, sample_rate, speed), dtype='float32')
+        return pcm_buffer(audio_data, sample_rate), "audio/pcm", "pcm"
 
     if output_format == "wav" and abs(speed - 1.0) < 1e-3:
-        return wav_buffer, "audio/wav", "wav"
+        return wav_buffer(audio_data, sample_rate), "audio/wav", "wav"
 
-    # Load as pydub AudioSegment
-    audio_segment = AudioSegment.from_wav(wav_buffer)
-
-    # Apply playback speed
-    audio_segment = apply_speed(audio_segment, speed)
-
-    # Convert to requested format
     output_buffer = io.BytesIO()
 
-    if output_format == "mp3":
+    if output_format == "wav":
+        output_buffer = stretch_wav(audio_data, sample_rate, speed)
+        media_type = "audio/wav"
+        extension = "wav"
+    elif output_format == "mp3":
+        audio_segment = AudioSegment.from_wav(
+            stretch_wav(audio_data, sample_rate, speed))
         audio_segment.export(output_buffer, format="mp3", bitrate="128k")
         media_type = "audio/mpeg"
         extension = "mp3"
-    elif output_format == "wav":
-        audio_segment.export(output_buffer, format="wav")
-        media_type = "audio/wav"
-        extension = "wav"
     elif output_format == "ogg":
+        audio_segment = AudioSegment.from_wav(
+            stretch_wav(audio_data, sample_rate, speed))
         # libvorbis rejects an explicit bitrate for 24 kHz mono audio, so use -q:a
         audio_segment.export(output_buffer, format="ogg",
                              parameters=["-q:a", "4"])
@@ -155,6 +182,62 @@ def convert_audio(audio_data, output_format: str, sample_rate: int = SAMPLE_RATE
     return output_buffer, media_type, extension
 
 
+def audio_chunks(text: str, voice: str, speed: float):
+    """Yield float32 audio chunks as the model produces them."""
+    if MODEL_APPLIES_SPEED:
+        yield from m.generate_stream(text, voice=voice, speed=speed)
+        return
+    if abs(speed - 1.0) < 1e-3:
+        yield from m.generate_stream(text, voice=voice)
+        return
+    # This model cannot apply speed itself: synthesize everything, stretch once,
+    # then stream the result. Chunk-level streaming is lost, the wire format is not.
+    audio = m.generate(text, voice=voice)
+    stretched, _ = sf.read(stretch_wav(audio, SAMPLE_RATE, speed),
+                           dtype='float32')
+    yield stretched
+
+
+def estimate_usage(text: str, samples: int) -> dict:
+    """Token counts are not reported by the model, so estimate them."""
+    input_tokens = max(1, math.ceil(len(text) / 4))
+    # The audio decoder consumes roughly 25 tokens per second of speech.
+    output_tokens = max(1, round(samples / SAMPLE_RATE * 25))
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def sse_event(payload: dict) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def speech_events(text: str, voice: str, speed: float):
+    """OpenAI `stream_format: "sse"` events carrying base64 PCM deltas."""
+    samples = 0
+    try:
+        for chunk in audio_chunks(text, voice, speed):
+            pcm = pcm_buffer(chunk, SAMPLE_RATE).getvalue()
+            samples += len(chunk)
+            if pcm:
+                yield sse_event({
+                    "type": "speech.audio.delta",
+                    "audio": base64.b64encode(pcm).decode("ascii"),
+                })
+    except Exception as e:
+        yield sse_event({
+            "type": "error",
+            "error": {"message": str(e), "type": "server_error"},
+        })
+        return
+    yield sse_event({
+        "type": "speech.audio.done",
+        "usage": estimate_usage(text, samples),
+    })
+
+
 @app.post("/v1/audio/speech")
 async def create_speech(request: TTSRequest):
     """OpenAI-compatible TTS endpoint."""
@@ -164,17 +247,23 @@ async def create_speech(request: TTSRequest):
         raise HTTPException(status_code=400, detail="Input text is required")
 
     # Validate format
-    supported_formats = ["wav", "mp3", "ogg"]
+    supported_formats = ["wav", "mp3", "ogg", "pcm"]
     if request.response_format not in supported_formats:
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported format. Supported: {', '.join(supported_formats)}"
         )
 
-    if request.stream_format != "audio":
+    if request.stream_format not in ("audio", "sse"):
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported stream format. Supported: audio"
+            detail="Unsupported stream format. Supported: audio, sse"
+        )
+
+    if request.stream_format == "sse" and request.response_format != "pcm":
+        raise HTTPException(
+            status_code=400,
+            detail="Response format must be pcm when stream format is sse"
         )
 
     if not MIN_SPEED <= request.speed <= MAX_SPEED:
@@ -185,6 +274,16 @@ async def create_speech(request: TTSRequest):
 
     # Map voice to available voice
     mapped_voice = resolve_voice(request.voice)
+
+    if request.stream_format == "sse":
+        return StreamingResponse(
+            speech_events(request.input, mapped_voice, request.speed),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     try:
         # Generate audio (blocking native call, run off the event loop)

@@ -9,7 +9,8 @@ automatically downloaded and loaded on startup.
 ## Features
 
 * OpenAI-compatible `/v1/audio/speech` endpoint
-* Multiple output formats: WAV, MP3, OGG
+* Multiple output formats: WAV, MP3, OGG, raw PCM
+* Streaming audio as OpenAI `speech.audio.delta` / `speech.audio.done` server-sent events
 * `speed` from 0.25 to 4.0
 * OpenAI voice names (`alloy`, `echo`, ...) mapped onto the loaded model's voices
 * Multilingual voices (pico/nano: 8 languages, mini: 16, `kitten-tts-2`: 20+)
@@ -63,11 +64,42 @@ with open("output.mp3", "wb") as f:
     f.write(response.content)
 ```
 
+### Streaming
+
+Set `stream_format` to `sse` (and `response_format` to `pcm`) to receive the audio as OpenAI-style
+server-sent events: `speech.audio.delta` events carry base64 24 kHz 16-bit mono PCM, followed by a
+`speech.audio.done` event with usage. Audio is sent sentence by sentence as the model produces it, so
+only long inputs benefit; short ones arrive as a single delta.
+
+```bash
+curl -N -X POST http://localhost:8000/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Long text goes here.","voice":"alloy","response_format":"pcm","stream_format":"sse"}'
+```
+
+```python
+import base64
+from openai import OpenAI
+
+client = OpenAI(api_key="dummy", base_url="http://localhost:8000/v1")
+
+audio = b""
+with client.audio.speech.with_streaming_response.create(
+    model="tts-1", input="Long text goes here.", voice="alloy",
+    response_format="pcm", stream_format="sse",
+) as response:
+    for event in response:
+        if event.type == "speech.audio.delta":
+            audio += base64.b64decode(event.audio)
+```
+
+`speech.audio.done` carries estimated token counts, since the model does not report them.
+
 ## API Endpoints
 
 | Endpoint              | Description                                        |
 | --------------------- | -------------------------------------------------- |
-| POST /v1/audio/speech | Generate speech audio                              |
+| POST /v1/audio/speech | Generate speech audio (formats: `wav`, `mp3`, `ogg`, `pcm`) |
 | GET /v1/models        | List the loaded model plus `tts-1`/`tts-1-hd` for compatibility |
 | GET /v1/voices        | List the voices of the loaded model                |
 | GET /health           | Health check                                       |
