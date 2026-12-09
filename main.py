@@ -1,11 +1,13 @@
 from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel
+import inspect
 import soundfile as sf
 import io
 import os
 
-from kittentts import KittenTTS
+from kittenml import KittenTTS
 from pydub import AudioSegment
 from pydub.utils import which
 
@@ -15,30 +17,76 @@ AudioSegment.converter = which("ffmpeg")
 app = FastAPI(title="KittenTTS API")
 
 # Initialize the model at startup
-model_name = os.environ.get("KITTEN_TTS_MODEL", "KittenML/kitten-tts-mini-0.8")
+model_name = os.environ.get("KITTEN_TTS_MODEL", "KittenML/kitten-tts-2-pico")
 m = KittenTTS(model_name)
 
-# Voice mapping from OpenAI-style voices to KittenTTS voices
-VOICE_MAPPING = {
-    # OpenAI-style -> KittenTTS
+SAMPLE_RATE = m.sample_rate
+
+# Whether the loaded model applies `speed` itself (KittenTTS 2 nano/pico/mini do,
+# the KittenTTS 2 speech language model does not).
+MODEL_APPLIES_SPEED = "speed" in inspect.signature(m.generate).parameters
+
+# OpenAI-style voices, mapped onto whatever voices the loaded model actually has.
+OPENAI_VOICES = [
+    "alloy", "ash", "ballad", "coral", "echo", "fable",
+    "nova", "onyx", "sage", "shimmer", "verse",
+]
+
+# Preferred KittenTTS voice for each OpenAI voice (KittenTTS 2 0.8 speaker names).
+PREFERRED_VOICE = {
     "alloy": "Jasper",
+    "ash": "Bruno",
+    "ballad": "Hugo",
+    "coral": "Bella",
     "echo": "Bruno",
     "fable": "Luna",
+    "nova": "Rosie",
     "onyx": "Bruno",
+    "sage": "Kiki",
     "shimmer": "Kiki",
-    # Direct mapping for KittenTTS voices
-    "Jasper": "Jasper",
-    "Bella": "Bella",
-    "Luna": "Luna",
-    "Bruno": "Bruno",
-    "Rosie": "Rosie",
-    "Hugo": "Hugo",
-    "Kiki": "Kiki",
-    "Leo": "Leo",
+    "verse": "Leo",
 }
 
-DEFAULT_VOICE = "Jasper"
-SAMPLE_RATE = 24000
+
+def available_voices():
+    """Flatten the model's voices into one list (per-language for nano/pico/mini)."""
+    voices = m.available_voices
+    if isinstance(voices, dict):
+        flat = [name for names in voices.values() for name in names]
+    else:
+        flat = list(voices)
+    seen = set()
+    return [v for v in flat if not (v in seen or seen.add(v))]
+
+
+MODEL_VOICES = available_voices()
+DEFAULT_VOICE = "Jasper" if "Jasper" in MODEL_VOICES else MODEL_VOICES[0]
+
+# OpenAI voice -> model voice, built from the voices this model actually has.
+VOICE_MAPPING = {}
+for index, openai_voice in enumerate(OPENAI_VOICES):
+    preferred = PREFERRED_VOICE[openai_voice]
+    if preferred in MODEL_VOICES:
+        VOICE_MAPPING[openai_voice] = preferred
+    else:
+        VOICE_MAPPING[openai_voice] = MODEL_VOICES[index % len(MODEL_VOICES)]
+
+MIN_SPEED = 0.25
+MAX_SPEED = 4.0
+
+
+def resolve_voice(voice: str) -> str:
+    """Map an OpenAI-style or KittenTTS voice name to a model voice."""
+    name = (voice or "").strip()
+    if name in VOICE_MAPPING:
+        return VOICE_MAPPING[name]
+    if name in MODEL_VOICES:
+        return name
+    lowered = name.lower()
+    for candidate in MODEL_VOICES:
+        if candidate.lower() == lowered:
+            return candidate
+    return DEFAULT_VOICE
 
 
 class TTSRequest(BaseModel):
@@ -50,7 +98,23 @@ class TTSRequest(BaseModel):
     stream_format: str = "audio"
 
 
-def convert_audio(audio_data, output_format: str, sample_rate: int = SAMPLE_RATE):
+def apply_speed(audio_segment: AudioSegment, speed: float) -> AudioSegment:
+    """Time-stretch without changing pitch, using ffmpeg atempo via pydub."""
+    if abs(speed - 1.0) < 1e-3:
+        return audio_segment
+    while speed > 2.0:
+        audio_segment = audio_segment.speedup(playback_speed=2.0)
+        speed /= 2.0
+    while speed < 0.5:
+        audio_segment = audio_segment.speedup(playback_speed=0.5)
+        speed /= 0.5
+    if abs(speed - 1.0) >= 1e-3:
+        audio_segment = audio_segment.speedup(playback_speed=speed)
+    return audio_segment
+
+
+def convert_audio(audio_data, output_format: str, sample_rate: int = SAMPLE_RATE,
+                  speed: float = 1.0):
     """Convert audio to the requested format."""
 
     # First, write audio to WAV buffer
@@ -58,8 +122,14 @@ def convert_audio(audio_data, output_format: str, sample_rate: int = SAMPLE_RATE
     sf.write(wav_buffer, audio_data, sample_rate, format='WAV')
     wav_buffer.seek(0)
 
+    if output_format == "wav" and abs(speed - 1.0) < 1e-3:
+        return wav_buffer, "audio/wav", "wav"
+
     # Load as pydub AudioSegment
     audio_segment = AudioSegment.from_wav(wav_buffer)
+
+    # Apply playback speed
+    audio_segment = apply_speed(audio_segment, speed)
 
     # Convert to requested format
     output_buffer = io.BytesIO()
@@ -69,11 +139,13 @@ def convert_audio(audio_data, output_format: str, sample_rate: int = SAMPLE_RATE
         media_type = "audio/mpeg"
         extension = "mp3"
     elif output_format == "wav":
-        output_buffer = wav_buffer
+        audio_segment.export(output_buffer, format="wav")
         media_type = "audio/wav"
         extension = "wav"
     elif output_format == "ogg":
-        audio_segment.export(output_buffer, format="ogg", bitrate="128k")
+        # libvorbis rejects an explicit bitrate for 24 kHz mono audio, so use -q:a
+        audio_segment.export(output_buffer, format="ogg",
+                             parameters=["-q:a", "4"])
         media_type = "audio/ogg"
         extension = "ogg"
     else:
@@ -105,19 +177,28 @@ async def create_speech(request: TTSRequest):
             detail=f"Unsupported stream format. Supported: audio"
         )
 
+    if not MIN_SPEED <= request.speed <= MAX_SPEED:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Speed must be between {MIN_SPEED} and {MAX_SPEED}"
+        )
+
     # Map voice to available voice
-    mapped_voice = VOICE_MAPPING.get(request.voice, DEFAULT_VOICE)
+    mapped_voice = resolve_voice(request.voice)
 
     try:
-        # Generate audio
-        audio = m.generate(request.input, voice=mapped_voice,
-                           speed=request.speed)
+        # Generate audio (blocking native call, run off the event loop)
+        kwargs = {"voice": mapped_voice}
+        if MODEL_APPLIES_SPEED:
+            kwargs["speed"] = request.speed
+        audio = await run_in_threadpool(m.generate, request.input, **kwargs)
 
         # Convert to requested format
         audio_buffer, media_type, extension = convert_audio(
             audio,
             request.response_format,
-            SAMPLE_RATE
+            SAMPLE_RATE,
+            1.0 if MODEL_APPLIES_SPEED else request.speed
         )
 
         return Response(
@@ -151,7 +232,9 @@ async def list_models():
 @app.get("/v1/voices")
 async def list_voices():
     """List available voices."""
-    voices = list(VOICE_MAPPING.keys())
+    voices = list(VOICE_MAPPING.keys()) + [
+        voice for voice in MODEL_VOICES if voice not in VOICE_MAPPING
+    ]
     return {
         "object": "list",
         "data": [

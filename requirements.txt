@@ -3,4 +3,8 @@ uvicorn>=0.27.0
 soundfile>=0.12.1
 pydantic>=2.5.0
 pydub>=0.25.1
-https://github.com/KittenML/KittenTTS/releases/download/0.8.1/kittentts-0.8.1-py3-none-any.whl
+# KittenTTS 2 (speech language model) plus the nano/pico/mini ONNX models.
+# Installs torch and onnxruntime; the ONNX models do not need a GPU.
+kittenml>=0.9.9
+# English frontend (grapheme-to-phoneme) used by the ONNX models. Must match spacy 3.8.x.
+https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
