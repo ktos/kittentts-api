@@ -135,9 +135,16 @@ default model — update it when the default model or the alias list changes.
 ## CI / releases
 
 `.github/workflows/docker.yml` builds a multi-arch (`linux/amd64,linux/arm64`) image and pushes to
-`ghcr.io/ktos/kittentts-api`, tagging `latest` on the default branch.
+`ghcr.io/ktos/kittentts-api`. Two mutually exclusive jobs:
 
-**Gotcha:** the workflow only triggers on pushes/PRs to `master` and only when `Dockerfile`,
-`main.py`, `requirements.txt`, or the workflow file change. Changes on other branches will not build
-the image. Any new source file must be added to the `paths:` filters and to the `Dockerfile`'s `COPY`
-list, or it will be missing at runtime.
+- `build` (`pull_request` only): builds `linux/amd64` with `push: false, load: true` and logs the
+  image size. No registry login, no `packages: write` permission — PRs cannot publish.
+- `push` (`push` to `master` only): logs in, builds `linux/amd64,linux/arm64` multi-arch and pushes,
+  tagging `latest` on the default branch.
+
+Both jobs are gated by `if: github.event_name == ...`, so keep that gate if you add jobs.
+
+**Gotcha:** the workflow only triggers on pushes/PRs to `master` (the repository's default branch; the
+workflow spells `master`, not `main`) and only when `Dockerfile`, `main.py`, `requirements.txt`, or the
+workflow file change. Changes on other branches will not build the image. Any new source file must be
+added to the `paths:` filters and to the `Dockerfile`'s `COPY` list, or it will be missing at runtime.
