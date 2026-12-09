@@ -68,7 +68,7 @@ with open("output.mp3", "wb") as f:
 | Endpoint              | Description                                        |
 | --------------------- | -------------------------------------------------- |
 | POST /v1/audio/speech | Generate speech audio                              |
-| GET /v1/models        | List available models (`tts-1` for compatibility)  |
+| GET /v1/models        | List the loaded model plus `tts-1`/`tts-1-hd` for compatibility |
 | GET /v1/voices        | List the voices of the loaded model                |
 | GET /health           | Health check                                       |
 

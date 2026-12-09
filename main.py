@@ -218,10 +218,12 @@ async def create_speech(request: TTSRequest):
 
 @app.get("/v1/models")
 async def list_models():
-    """List available models (for compatibility)."""
+    """List the loaded model, plus the OpenAI names for compatibility."""
     return {
         "object": "list",
         "data": [
+            {"id": model_name, "object": "model", "created": 0,
+                "owned_by": "kitten"},
             {"id": "tts-1", "object": "model", "created": 0, "owned_by": "kitten"},
             {"id": "tts-1-hd", "object": "model",
                 "created": 0, "owned_by": "kitten"},

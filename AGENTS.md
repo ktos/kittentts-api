@@ -95,8 +95,9 @@ adding a Kitten voice needs no code change; adding an OpenAI alias only needs an
   0.25-4.0 -> 400 with a `detail` string.
 - `ValueError` from the model or conversion -> 400; any other exception -> 500 prefixed
   `"TTS generation failed: "`.
-- `list_models` returns hardcoded `tts-1` / `tts-1-hd` entries purely for client compatibility; the
-  `model` field on requests is accepted but otherwise ignored.
+- `list_models` returns the loaded repository id (`KITTEN_TTS_MODEL`) followed by hardcoded
+  `tts-1` / `tts-1-hd` entries purely for client compatibility; the `model` field on requests is
+  accepted but otherwise ignored.
 
 ## Encoding gotchas
 
