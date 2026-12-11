@@ -37,6 +37,11 @@ ENV PATH="/opt/venv/bin:$PATH"
 WORKDIR /app
 COPY main.py .
 
+# Model to load at startup. Weights are downloaded on first start; mount a
+# volume on $HF_HOME to keep them across container re-creations.
+ENV KITTEN_TTS_MODEL=KittenML/kitten-tts-2-pico
+ENV HF_HOME=/cache/huggingface
+
 # Expose port
 EXPOSE 8000
 
