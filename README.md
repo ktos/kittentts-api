@@ -123,6 +123,10 @@ Example:
 docker run -e KITTEN_TTS_MODEL=KittenML/kitten-tts-2-mini -p 8000:8000 kittentts-api
 ```
 
+Logs go to stderr. `LOG_LEVEL` (default `INFO`) sets the verbosity; `DEBUG` also logs generation timings. A failed
+speech request logs its full traceback at `ERROR` (`speech request failed`) before the 500 is returned, so check the
+container logs for that entry to find the underlying cause.
+
 ### Voices
 
 `voice` accepts an OpenAI voice name (`alloy`, `ash`, `ballad`, `coral`, `echo`, `fable`, `nova`, `onyx`, `sage`,
