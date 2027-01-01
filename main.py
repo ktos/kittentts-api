@@ -5,22 +5,34 @@ from pydantic import BaseModel
 import base64
 import inspect
 import json
+import logging
 import math
 import soundfile as sf
 import io
 import os
+import time
 
 from kittenml import KittenTTS
 from pydub import AudioSegment
 from pydub.utils import which
 
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("kittentts_api")
+
 # Configure pydub to use ffmpeg
-AudioSegment.converter = which("ffmpeg")
+FFMPEG_PATH = which("ffmpeg")
+AudioSegment.converter = FFMPEG_PATH
+if FFMPEG_PATH is None:
+    logger.warning("ffmpeg not found on PATH: mp3/ogg output and speed adjustment will fail")
 
 app = FastAPI(title="KittenTTS API")
 
 # Initialize the model at startup
 model_name = os.environ.get("KITTEN_TTS_MODEL", "KittenML/kitten-tts-2-pico")
+logger.info("Loading model %s", model_name)
 m = KittenTTS(model_name)
 
 SAMPLE_RATE = m.sample_rate
@@ -28,6 +40,7 @@ SAMPLE_RATE = m.sample_rate
 # Whether the loaded model applies `speed` itself (KittenTTS 2 nano/pico/mini do,
 # the KittenTTS 2 speech language model does not).
 MODEL_APPLIES_SPEED = "speed" in inspect.signature(m.generate).parameters
+logger.info("Model loaded: sample_rate=%s, applies_speed=%s", SAMPLE_RATE, MODEL_APPLIES_SPEED)
 
 # OpenAI-style voices, mapped onto whatever voices the loaded model actually has.
 OPENAI_VOICES = [
@@ -89,6 +102,9 @@ for index, openai_voice in enumerate(OPENAI_VOICES):
     else:
         english = default_language_voices()
         VOICE_MAPPING[openai_voice] = english[index % len(english)]
+
+logger.info("Voice mapping: %s", VOICE_MAPPING)
+logger.info("Default voice: %s", DEFAULT_VOICE)
 
 MIN_SPEED = 0.25
 MAX_SPEED = 4.0
@@ -243,6 +259,8 @@ def speech_events(text: str, voice: str, speed: float):
                     "audio": base64.b64encode(pcm).decode("ascii"),
                 })
     except Exception as e:
+        logger.exception("sse speech stream failed after %d samples (voice=%r, speed=%s, chars=%d)",
+                         samples, voice, speed, len(text))
         yield sse_event({
             "type": "error",
             "error": {"message": str(e), "type": "server_error"},
@@ -290,6 +308,11 @@ async def create_speech(request: TTSRequest):
 
     # Map voice to available voice
     mapped_voice = resolve_voice(request.voice)
+    logger.info(
+        "speech request: model=%s voice=%r -> %r format=%s stream=%s speed=%s chars=%d",
+        request.model, request.voice, mapped_voice, request.response_format,
+        request.stream_format, request.speed, len(request.input),
+    )
 
     if request.stream_format == "sse":
         return StreamingResponse(
@@ -301,12 +324,14 @@ async def create_speech(request: TTSRequest):
             },
         )
 
+    started = time.perf_counter()
     try:
         # Generate audio (blocking native call, run off the event loop)
         kwargs = {"voice": mapped_voice}
         if MODEL_APPLIES_SPEED:
             kwargs["speed"] = request.speed
         audio = await run_in_threadpool(m.generate, request.input, **kwargs)
+        logger.debug("generated %d samples in %.2fs", len(audio), time.perf_counter() - started)
 
         # Convert to requested format
         audio_buffer, media_type, extension = convert_audio(
@@ -316,8 +341,11 @@ async def create_speech(request: TTSRequest):
             1.0 if MODEL_APPLIES_SPEED else request.speed
         )
 
+        body = audio_buffer.read()
+        logger.info("speech done: format=%s bytes=%d in %.2fs",
+                    request.response_format, len(body), time.perf_counter() - started)
         return Response(
-            content=audio_buffer.read(),
+            content=body,
             media_type=media_type,
             headers={
                 "Content-Disposition": f"attachment; filename=speech.{extension}"
@@ -325,8 +353,14 @@ async def create_speech(request: TTSRequest):
         )
 
     except ValueError as e:
+        logger.warning("speech request rejected: %s", e)
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
+        logger.exception(
+            "speech request failed after %.2fs (voice=%r, format=%s, speed=%s, chars=%d)",
+            time.perf_counter() - started, mapped_voice, request.response_format,
+            request.speed, len(request.input),
+        )
         raise HTTPException(
             status_code=500, detail=f"TTS generation failed: {str(e)}")
 
